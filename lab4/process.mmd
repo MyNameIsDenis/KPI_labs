@@ -1,0 +1,79 @@
+---
+title: Lab 4 — Машина станів процесу «Переказ за IBAN» (UC-05)
+---
+stateDiagram-v2
+    direction TB
+
+    state "CREATED" as CREATED
+    state "AWAITING_CONFIRMATION" as AWAITING_CONFIRMATION
+    state "PROCESSING" as PROCESSING
+    state "COMPLETED" as COMPLETED
+    state "REJECTED" as REJECTED
+    state "CANCELLED" as CANCELLED
+    state "Перевірка балансу (FR-03a)" as BalanceCheck
+    state "Перевірка денного ліміту (FR-03b)" as DailyLimitCheck
+    state "Перевірка ліміту довіреної особи (FR-04)" as HolderLimitCheck
+    state "Push ініціатору" as NotifyInitiator
+    state "Push власнику рахунку отримувача" as NotifyRecipient
+
+    state recipientChoice <<choice>>
+    state checksFork <<fork>>
+    state checksJoin <<join>>
+    state checksChoice <<choice>>
+    state codeChoice <<choice>>
+    state debitChoice <<choice>>
+    state notifyFork <<fork>>
+    state notifyJoin <<join>>
+
+    [*] --> CREATED : ✉ submitTransfer(iban, amount, purpose) від Клієнта / save TRANSFER, PAYEE
+    CREATED --> recipientChoice : findAccountByIban(iban)
+    recipientChoice --> REJECTED : [рахунок не знайдено або status ≠ ACTIVE] / reason = RECIPIENT_ACCOUNT_INACTIVE
+    recipientChoice --> checksFork : [рахунок отримувача ACTIVE]
+
+    checksFork --> BalanceCheck
+    checksFork --> DailyLimitCheck
+    checksFork --> HolderLimitCheck
+    BalanceCheck --> checksJoin : OK або INSUFFICIENT_FUNDS
+    DailyLimitCheck --> checksJoin : OK або DAILY_LIMIT_EXCEEDED
+    HolderLimitCheck --> checksJoin : OK або SPENDING_LIMIT_EXCEEDED (лише TRUSTEE)
+    checksJoin --> checksChoice
+
+    checksChoice --> REJECTED : [хоча б одна перевірка не пройдена] / reason = перша за порядком FR-05
+    checksChoice --> AWAITING_CONFIRMATION : [усі OK] / issueConfirmation() ✉ sendSms(code) → Клієнт
+
+    AWAITING_CONFIRMATION --> codeChoice : ✉ confirmTransfer(code) від Клієнта
+    AWAITING_CONFIRMATION --> CANCELLED : ✉ expireOverdue() від ExpiryScheduler [now ≥ expiresAt, відповіді немає] / CONFIRMATION = EXPIRED
+
+    codeChoice --> CANCELLED : [now ≥ expiresAt] / CONFIRMATION = EXPIRED
+    codeChoice --> PROCESSING : [now < expiresAt і hash(code) = codeHash] / CONFIRMATION = CONFIRMED
+    codeChoice --> AWAITING_CONFIRMATION : [невірний код, attemptsLeft > 1] / attemptsLeft − 1 ✉ «лишилося N спроб» → Клієнт
+    codeChoice --> CANCELLED : [невірний код, attemptsLeft = 1] / attemptsLeft = 0, CONFIRMATION = FAILED
+
+    PROCESSING --> debitChoice : executeTransfer() — атомарно
+    debitChoice --> COMPLETED : [amount ≤ balance] / LEDGER_ENTRY DEBIT + CREDIT, completedAt
+    debitChoice --> REJECTED : [amount > balance] / rollback, reason = INSUFFICIENT_FUNDS
+
+    COMPLETED --> notifyFork
+    notifyFork --> NotifyInitiator : ✉ sendPush → Ініціатор (без очікування)
+    notifyFork --> NotifyRecipient : ✉ sendPush → Власник рахунку отримувача (без очікування)
+    NotifyInitiator --> notifyJoin
+    NotifyRecipient --> notifyJoin
+    notifyJoin --> [*]
+
+    REJECTED --> [*] : ✉ sendPush(reason) → Ініціатор (без очікування)
+    CANCELLED --> [*] : ✉ sendPush(причина) → Ініціатор (без очікування)
+
+    note right of AWAITING_CONFIRMATION
+        Очікування відповіді на SMS-код.
+        Відповідь: confirmTransfer(code).
+        Без відповіді: таймаут 5 хв,
+        ExpiryScheduler кожні 30 с.
+        Зміни amount/PAYEE заборонено (FR-07).
+    end note
+
+    classDef persisted fill:#e6f4ff,stroke:#1677ff,stroke-width:2px,color:#000
+    classDef final fill:#f6ffed,stroke:#52c41a,stroke-width:2px,color:#000
+    classDef fail fill:#fff1f0,stroke:#f5222d,stroke-width:2px,color:#000
+    class CREATED,AWAITING_CONFIRMATION,PROCESSING persisted
+    class COMPLETED final
+    class REJECTED,CANCELLED fail
